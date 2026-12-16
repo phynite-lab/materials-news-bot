@@ -225,6 +225,32 @@ ARTICLE_TYPE_CHECK_HOSTS = (
     "science.org",
 )
 
+# News aggregators whose RSS descriptions often truncate before naming the peer-reviewed journal
+AGGREGATOR_SOURCES = {"Phys.org", "ScienceDaily"}
+
+# Authoritative DOI prefix fallback mapping to canonical journal names
+DOI_JOURNAL_PREFIX_MAP = (
+    ("10.1038/s41586-", "Nature"),
+    ("10.1038/s41563-", "Nature Materials"),
+    ("10.1038/s41560-", "Nature Energy"),
+    ("10.1038/s41565-", "Nature Nanotechnology"),
+    ("10.1038/s41567-", "Nature Physics"),
+    ("10.1038/s41928-", "Nature Electronics"),
+    ("10.1038/s41566-", "Nature Photonics"),
+    ("10.1038/s41467-", "Nature Communications"),
+    ("10.1126/science.", "Science"),
+    ("10.1126/sciadv.", "Science Advances"),
+    ("10.1103/physrevlett", "Physical Review Letters"),
+    ("10.1103/physrevx", "Physical Review X"),
+    ("10.1103/physrevmaterials", "Physical Review Materials"),
+    ("10.1103/physrevb", "Physical Review B"),
+)
+
+_BOT_USER_AGENT = (
+    "Mozilla/5.0 (compatible; MaterialsNewsDigestBot/2.0; "
+    "+https://github.com/phynite-lab/materials-news-bot)"
+)
+
 # Negative Categories: severe penalty to disqualify non-materials fields
 NEGATIVE_CATEGORIES = {
     "quantum_computing": {
@@ -385,6 +411,57 @@ def clean_url(url: Optional[str]) -> str:
     ))
 
 
+def _fetch_html(
+    url: str,
+    timeout: int = 8,
+    max_bytes: Optional[int] = None,
+    use_cookies: bool = False,
+) -> Optional[str]:
+    """Fetches UTF-8 HTML from a URL using the bot User-Agent (fails open on error)."""
+    if not url:
+        return None
+    try:
+        if use_cookies:
+            opener = urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+            )
+            opener.addheaders = [("User-Agent", _BOT_USER_AGENT)]
+            with opener.open(url, timeout=timeout) as resp:
+                raw = resp.read(max_bytes) if max_bytes else resp.read()
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": _BOT_USER_AGENT})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(max_bytes) if max_bytes else resp.read()
+        return raw.decode("utf-8", errors="ignore")
+    except Exception as exc:
+        logger.debug("Failed to fetch HTML from %s: %s", url, exc)
+        return None
+
+
+def extract_doi_from_html(html_text: str) -> Optional[str]:
+    """Extracts the primary paper DOI URL from article HTML content."""
+    if not html_text:
+        return None
+
+    doi_match = re.search(r"https?://(?:dx\.)?doi\.org/(10\.[0-9]{4,9}/[^\s\"\'<>]+)", html_text)
+    if doi_match:
+        doi = doi_match.group(1).rstrip(".,;()")
+        return f"https://doi.org/{doi}"
+
+    journal_match = re.search(
+        r"https?://(?:www\.)?(?:science\.org/doi/|nature\.com/articles/|journals\.aps\.org/prl/abstract/)[^\s\"\'<>]+",
+        html_text,
+    )
+    if journal_match:
+        return journal_match.group(0).rstrip(".,;()")
+
+    raw_doi = re.search(r"\b(10\.[0-9]{4,9}/[a-zA-Z0-9\.\-\_]+)\b", html_text)
+    if raw_doi:
+        return f"https://doi.org/{raw_doi.group(1)}"
+
+    return None
+
+
 def extract_doi_link(url: str, timeout: int = 8) -> Optional[str]:
     """Extracts the original published paper DOI link from article webpage or direct URL."""
     if not url or "arxiv.org" in url:
@@ -400,42 +477,96 @@ def extract_doi_link(url: str, timeout: int = 8) -> Optional[str]:
         if nat_m:
             return f"https://doi.org/10.1038/{nat_m.group(1)}"
 
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (compatible; MaterialsNewsDigestBot/2.0; "
-                "+https://github.com/phynite-lab/materials-news-bot)"
-            ),
-        },
+    html_text = _fetch_html(url, timeout=timeout)
+    if not html_text:
+        return None
+    return extract_doi_from_html(html_text)
+
+
+def detect_journal_from_doi(doi_link: Optional[str]) -> Optional[str]:
+    """Maps known publisher DOI prefixes to canonical journal titles."""
+    if not doi_link:
+        return None
+    lower = doi_link.lower()
+    for prefix, journal_name in DOI_JOURNAL_PREFIX_MAP:
+        if prefix in lower:
+            return journal_name
+    return None
+
+
+def _extract_normalized_doi(ref: Optional[str]) -> Optional[str]:
+    """Extracts a normalized lowercase DOI from a DOI string, doi.org URL, or Nature article URL."""
+    if not ref:
+        return None
+    doi_m = re.search(r"(10\.[0-9]{4,9}/[^\s\"\'<>#?]+)", ref, re.IGNORECASE)
+    if doi_m:
+        return doi_m.group(1).rstrip(".,;()").lower()
+    nat_m = re.search(r"nature\.com/articles/([a-zA-Z0-9\.\-\_]+)", ref, re.IGNORECASE)
+    if nat_m:
+        return f"10.1038/{nat_m.group(1).lower()}"
+    return None
+
+
+def extract_venue_and_doi_from_html(html_text: str) -> Tuple[Optional[str], Optional[str]]:
+    """Extracts the canonical peer-reviewed journal name and DOI from news aggregator HTML."""
+    if not html_text:
+        return None, None
+
+    doi_link = extract_doi_from_html(html_text)
+    cited_candidates: List[str] = []
+    found_structured_block = False
+
+    # Phys.org structured citation block: <p><strong>Journal information:</strong> <cite>...</cite>
+    phys_match = re.search(
+        r"Journal information:\s*(?:</strong>)?\s*(.*?)\s*</p>",
+        html_text,
+        re.IGNORECASE | re.DOTALL,
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            html_text = resp.read().decode("utf-8", errors="ignore")
+    if phys_match:
+        found_structured_block = True
+        block = phys_match.group(1)
+        cite_tags = re.findall(r"<cite[^>]*>(.*?)</cite>", block, re.IGNORECASE | re.DOTALL)
+        if cite_tags:
+            cited_candidates.extend(cite_tags)
+        else:
+            plain = re.sub(r"<[^>]+>", " ", block)
+            cited_candidates.extend(part.strip() for part in plain.split(",") if part.strip())
 
-        # 1. Look for direct DOI url
-        doi_match = re.search(r"https?://(?:dx\.)?doi\.org/(10\.[0-9]{4,9}/[^\s\"\'<>]+)", html_text)
-        if doi_match:
-            doi = doi_match.group(1).rstrip(".,;()")
-            return f"https://doi.org/{doi}"
+    # ScienceDaily structured citation block: <ol class="journal">...<em>Journal</em>...</ol>
+    sd_match = re.search(
+        r'<ol\b[^>]*class=["\']journal["\'][^>]*>(.*?)</ol>',
+        html_text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if sd_match:
+        found_structured_block = True
+        em_tags = re.findall(r"<(?:em|i)\b[^>]*>(.*?)</(?:em|i)>", sd_match.group(1), re.IGNORECASE | re.DOTALL)
+        cited_candidates.extend(em_tags)
 
-        # 2. Look for journal direct links
-        journal_match = re.search(
-            r"https?://(?:www\.)?(?:science\.org/doi/|nature\.com/articles/|journals\.aps\.org/prl/abstract/)[^\s\"\'<>]+",
-            html_text,
-        )
-        if journal_match:
-            return journal_match.group(0).rstrip(".,;()")
+    for raw_cand in cited_candidates:
+        cleaned = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", raw_cand)).split()).strip(" .,:;")
+        canonical = _CANONICAL_JOURNAL_MAP.get(cleaned.lower())
+        if canonical:
+            return canonical, doi_link
 
-        # 3. Look for raw DOI text
-        raw_doi = re.search(r"\b(10\.[0-9]{4,9}/[a-zA-Z0-9\.\-\_]+)\b", html_text)
-        if raw_doi:
-            return f"https://doi.org/{raw_doi.group(1)}"
+    doi_journal = detect_journal_from_doi(doi_link)
+    if doi_journal:
+        return doi_journal, doi_link
 
-        return None
-    except Exception as exc:
-        logger.debug("Could not extract DOI from %s: %s", url, exc)
-        return None
+    # Do not scan body prose if an explicit structured venue already named a non-indexed journal
+    if found_structured_block:
+        return None, doi_link
+
+    body_journal = detect_premier_journal(clean_text(html_text))
+    return body_journal, doi_link
+
+
+def fetch_aggregator_venue_and_doi(url: str, timeout: int = 8) -> Tuple[Optional[str], Optional[str]]:
+    """Fetches a news aggregator webpage to recover truncated journal venue and DOI links."""
+    html_text = _fetch_html(url, timeout=timeout)
+    if not html_text:
+        return None, None
+    return extract_venue_and_doi_from_html(html_text)
 
 
 def extract_article_type_from_html(html_text: str) -> Optional[str]:
@@ -482,23 +613,10 @@ def fetch_article_type(url: str, timeout: int = 8) -> Optional[str]:
     if not any(host == domain or host.endswith(f".{domain}") for domain in ARTICLE_TYPE_CHECK_HOSTS):
         return None
 
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
-    )
-    opener.addheaders = [
-        (
-            "User-Agent",
-            "Mozilla/5.0 (compatible; MaterialsNewsDigestBot/2.0; "
-            "+https://github.com/phynite-lab/materials-news-bot)",
-        )
-    ]
-    try:
-        with opener.open(url, timeout=timeout) as resp:
-            html_text = resp.read(200000).decode("utf-8", errors="ignore")
-        return extract_article_type_from_html(html_text)
-    except Exception as exc:
-        logger.debug("Could not fetch article type from %s: %s", url, exc)
+    html_text = _fetch_html(url, timeout=timeout, max_bytes=200000, use_cookies=True)
+    if not html_text:
         return None
+    return extract_article_type_from_html(html_text)
 
 
 def parse_date(date_str: Optional[str]) -> Optional[datetime.datetime]:
@@ -675,6 +793,7 @@ def calculate_impact_score(
     pub_date: Optional[datetime.datetime],
     source_name: str = "",
     curated_boost: float = 0.0,
+    detected_journal_override: Optional[str] = None,
 ) -> Tuple[float, List[str], Optional[str], Dict[str, Any]]:
     """
     Computes a research impact score based on keywords, material anchors,
@@ -741,7 +860,7 @@ def calculate_impact_score(
             keyword_score += min(cat_score, cat_cap)
 
     # 4. Premier journal prestige bonus (3 calibrated tiers)
-    detected_journal = detect_premier_journal(full_text, source_name)
+    detected_journal = detected_journal_override or detect_premier_journal(full_text, source_name)
     journal_boost = 0.0
     multidisciplinary_flagships = {
         "Nature", "Science", "Physical Review Letters", "Physical Review X",
@@ -964,6 +1083,7 @@ def fetch_feed(feed_cfg: Dict[str, Any], timeout: int = 15) -> List[Dict[str, An
             "score": score,
             "badges": badges,
             "premier_journal": premier_j,
+            "curated_boost": curated_boost,
             "breakdown": breakdown,
         })
 
@@ -1229,12 +1349,68 @@ def run_digest(
             all_articles = filtered_by_window
             logger.info("Retained %d articles within the last %d days", len(all_articles), days_window)
 
-        # Deduplicate against history
+        # Deduplicate against history (by ID, link, and normalized DOI)
+        seen_dois = {
+            d for item in history if (d := _extract_normalized_doi(item)) is not None
+        }
         fresh_candidates = [
             a for a in all_articles
-            if a["id"] not in history and a["link"] not in history
+            if a["id"] not in history
+            and a["link"] not in history
+            and (_extract_normalized_doi(a["link"]) or "") not in seen_dois
+            and (_extract_normalized_doi(a.get("doi_link")) or "") not in seen_dois
         ]
         logger.info("Found %d unseen candidates after history filtering", len(fresh_candidates))
+
+        # Enrich aggregator candidates (Phys.org / ScienceDaily) whose RSS snippets truncated before
+        # naming the peer-reviewed journal, when a flagship (+70) boost could lift them past threshold
+        feed_boost_map = {f["name"]: f.get("curated_boost", 0.0) for f in DEFAULT_FEEDS}
+        venue_cache: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+        enriched_candidates = []
+        for a in fresh_candidates:
+            bd = a.get("breakdown") or {}
+            if (
+                a.get("source") in AGGREGATOR_SOURCES
+                and not a.get("premier_journal")
+                and bd.get("has_material_anchor")
+                and bd.get("negative_penalty", 0.0) == 0.0
+                and a.get("score", 0.0) >= (min_score - 70.0)
+            ):
+                link = a.get("link", "")
+                if link not in venue_cache:
+                    venue_cache[link] = fetch_aggregator_venue_and_doi(link)
+                enriched_journal, doi_link = venue_cache[link]
+                if doi_link and "doi_link" not in a:
+                    a["doi_link"] = doi_link
+                doi_norm = _extract_normalized_doi(a.get("doi_link"))
+                if doi_norm and doi_norm in seen_dois:
+                    logger.info("Skipping duplicate paper already in history [%s]: %s", doi_norm, a["title"])
+                    continue
+                if enriched_journal:
+                    old_score = a["score"]
+                    c_boost = a.get("curated_boost", feed_boost_map.get(a.get("source", ""), 0.0))
+                    new_score, badges, premier_j, breakdown = calculate_impact_score(
+                        title=a.get("title", ""),
+                        description=a.get("description", ""),
+                        pub_date=parse_date(a.get("pub_date")),
+                        source_name=a.get("source", ""),
+                        curated_boost=c_boost,
+                        detected_journal_override=enriched_journal,
+                    )
+                    a["score"] = new_score
+                    a["badges"] = badges
+                    a["premier_journal"] = premier_j
+                    a["breakdown"] = breakdown
+                    logger.info(
+                        "Enriched %s venue [%s]: %.1f -> %.1f pts (%s)",
+                        a.get("source"),
+                        enriched_journal,
+                        old_score,
+                        new_score,
+                        a.get("title"),
+                    )
+            enriched_candidates.append(a)
+        fresh_candidates = enriched_candidates
 
         # Quality Gate: Tier-calibrated minimum impact threshold
         # - Tier 1 Flagships (Nature, Science, Nature Materials/Energy, PRL, PRX):
@@ -1285,9 +1461,14 @@ def run_digest(
             if len(selected) >= limit:
                 break
             cand_link = candidate.get("link", "")
-            if cand_link not in article_type_cache:
-                article_type_cache[cand_link] = fetch_article_type(cand_link)
-            art_type = article_type_cache[cand_link]
+            check_url = cand_link
+            if "nature.com" not in cand_link:
+                nat_doi = re.search(r"10\.1038/(s[0-9a-zA-Z\-]+)", candidate.get("doi_link") or "")
+                if nat_doi:
+                    check_url = f"https://www.nature.com/articles/{nat_doi.group(1)}"
+            if check_url not in article_type_cache:
+                article_type_cache[check_url] = fetch_article_type(check_url)
+            art_type = article_type_cache[check_url]
             if is_secondary_article_type(art_type):
                 logger.info(
                     "Skipping non-primary article [%s]: %s (%s)",

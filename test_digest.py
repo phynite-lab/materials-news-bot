@@ -17,8 +17,10 @@ from materials_digest import (
     calculate_impact_score,
     clean_text,
     clean_url,
+    detect_journal_from_doi,
     detect_premier_journal,
     extract_article_type_from_html,
+    extract_venue_and_doi_from_html,
     fetch_article_type,
     fetch_feed,
     get_journal_tier,
@@ -910,6 +912,139 @@ class TestSecondaryArticleFiltering(unittest.TestCase):
             with open(cand_file, "r", encoding="utf-8") as f:
                 saved = json.load(f)
             self.assertEqual(saved, [])
+
+
+class TestAggregatorVenueEnrichment(unittest.TestCase):
+    def test_extract_venue_and_doi_from_physorg_html(self):
+        html_phys = """
+        <div class="article-main">
+            <p>Zheng Wu et al., Topological piezoelectricity in bulk ferroelectrics, <i>Nature Materials</i> (2026).
+            <a data-doi="1" href="https://dx.doi.org/10.1038/s41563-026-02677-5">DOI: 10.1038/s41563-026-02677-5</a></p>
+            <p><strong>Journal information:</strong> <a href="https://phys.org/journals/nature-materials/"><cite>Nature Materials</cite></a></p>
+        </div>
+        """
+        journal, doi = extract_venue_and_doi_from_html(html_phys)
+        self.assertEqual(journal, "Nature Materials")
+        self.assertEqual(doi, "https://doi.org/10.1038/s41563-026-02677-5")
+
+    def test_extract_venue_does_not_false_positive_from_body_when_structured_venue_exists(self):
+        html_jpcb = """
+        <div class="article-main">
+            <p>Unlike the previous mechanism published in Nature (2020), we measured electron transport.</p>
+            <p><a href="https://dx.doi.org/10.1021/acs.jpcb.6c07114">DOI: 10.1021/acs.jpcb.6c07114</a></p>
+            <p><strong>Journal information:</strong> <a href="https://phys.org/journals/jpcb/"><cite>Journal of Physical Chemistry B</cite></a></p>
+        </div>
+        """
+        journal, doi = extract_venue_and_doi_from_html(html_jpcb)
+        self.assertIsNone(journal)
+        self.assertEqual(doi, "https://doi.org/10.1021/acs.jpcb.6c07114")
+
+    def test_extract_venue_and_doi_from_sciencedaily_html(self):
+        html_sd = """
+        <ol class="journal">
+            <li>Y. Lee et al. <strong>High-Tc nickelate</strong>. <em>Nature</em>, 2026 DOI:
+            <a href="http://dx.doi.org/10.1038/s41586-026-11385-8">10.1038/s41586-026-11385-8</a></li>
+        </ol>
+        """
+        journal, doi = extract_venue_and_doi_from_html(html_sd)
+        self.assertEqual(journal, "Nature")
+        self.assertEqual(doi, "https://doi.org/10.1038/s41586-026-11385-8")
+
+        html_sd_non_indexed = """
+        <ol class="journal">
+            <li>M. Elliott. <em>Journal of Chemical Education</em>, 2026 DOI: 10.1021/acs.jchemed.6c00141</li>
+        </ol>
+        """
+        journal2, _ = extract_venue_and_doi_from_html(html_sd_non_indexed)
+        self.assertIsNone(journal2)
+
+    def test_detect_journal_from_doi_abbreviation_fallback(self):
+        html_abbrev = """
+        <ol class="journal">
+            <li>Authors. <em>Nat. Mater.</em>, 2026 DOI:
+            <a href="https://doi.org/10.1038/s41563-026-02677-5">10.1038/s41563-026-02677-5</a></li>
+        </ol>
+        """
+        journal, doi = extract_venue_and_doi_from_html(html_abbrev)
+        self.assertEqual(journal, "Nature Materials")
+        self.assertEqual(detect_journal_from_doi(doi), "Nature Materials")
+
+    @patch("materials_digest.fetch_article_type")
+    @patch("materials_digest.fetch_aggregator_venue_and_doi")
+    @patch("materials_digest.fetch_feed")
+    def test_run_digest_enriches_truncated_physorg_flagship_and_deduplicates_doi(
+        self, mock_fetch, mock_enrich, mock_fetch_type
+    ):
+        pub_now = datetime.datetime.now(datetime.timezone.utc)
+        score, badges, premier_j, breakdown = calculate_impact_score(
+            title="Pressure pushes nickelate superconductivity close to liquid nitrogen",
+            description="A Stanford team compressed ultrathin nickelate films to boost superconductivity.",
+            pub_date=pub_now,
+            source_name="Phys.org",
+            curated_boost=15.0,
+        )
+        self.assertIsNone(premier_j)
+        self.assertLess(score, 115.0)
+
+        mock_fetch.side_effect = lambda feed_cfg: (
+            [
+                {
+                    "id": "phys-nickelate",
+                    "title": "Pressure pushes nickelate superconductivity close to liquid nitrogen",
+                    "link": "https://phys.org/news/2026-12-nickelate.html",
+                    "description": "A Stanford team compressed ultrathin nickelate films to boost superconductivity.",
+                    "source": "Phys.org",
+                    "category": "Materials Science",
+                    "pub_date": pub_now.isoformat(),
+                    "score": score,
+                    "badges": badges,
+                    "premier_journal": premier_j,
+                    "curated_boost": 15.0,
+                    "breakdown": breakdown,
+                }
+            ]
+            if feed_cfg["name"] == "Phys.org"
+            else []
+        )
+        mock_enrich.return_value = ("Nature", "https://doi.org/10.1038/s41586-026-11385-8")
+        mock_fetch_type.return_value = "Article"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist_file = os.path.join(tmpdir, "history.json")
+            cand_file = os.path.join(tmpdir, "candidate.json")
+
+            code = run_digest(
+                history_file=hist_file,
+                limit=1,
+                min_score=115.0,
+                staging=True,
+                save_candidate=cand_file,
+                dry_run=True,
+                verbose=False,
+            )
+            self.assertEqual(code, 0)
+            with open(cand_file, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved[0]["premier_journal"], "Nature")
+            self.assertEqual(saved[0]["doi_link"], "https://doi.org/10.1038/s41586-026-11385-8")
+            self.assertGreaterEqual(saved[0]["score"], 145.0)
+
+            # Now record the Nature URL directly in history and confirm Phys.org item is deduplicated by DOI
+            save_history(hist_file, {"https://www.nature.com/articles/s41586-026-11385-8"})
+            code2 = run_digest(
+                history_file=hist_file,
+                limit=1,
+                min_score=115.0,
+                staging=True,
+                save_candidate=cand_file,
+                dry_run=True,
+                verbose=False,
+            )
+            self.assertEqual(code2, 0)
+            with open(cand_file, "r", encoding="utf-8") as f:
+                saved2 = json.load(f)
+            self.assertEqual(saved2, [])
 
 
 if __name__ == "__main__":
